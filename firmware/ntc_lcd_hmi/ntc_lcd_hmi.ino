@@ -1,27 +1,31 @@
-// LX ESP32 数据采集节点 - v3 触屏 HMI 版（NTC 温度 + SW3 + LED + 本地触屏界面 + 串口 JSON）
-// 屏幕：ST7789 240x280（横屏显示 280x240，Adafruit setRotation(3)，视觉方向已实测确认）
-// 触摸：CST816T I2C（SDA=23, SCL=22, 地址 0x15），使用四点实测校准系数换算屏幕坐标
-// 串口：115200，兼容电脑端 PySide6 上位机 mini_monitor.py：
-//   上行采样：{"ts":1234,"ntc_raw":1972,"temp":23.8,"btn":0}（USB TX 暂停时停止发送采样，屏幕仍实时刷新）
-//   上行应答：{"ack":"set_interval",...} / {"ack":"pong"} / {"ack":"set_limit",...} / {"ack":"stream",...}
-//   下行命令：SET_INTERVAL 200、PING、SET_LIMIT 28.5、STREAM 0 / STREAM 1（均以 \n 结尾）
+// LX ESP32 数据采集节点 - v4 多传感器触屏 HMI 版
+// 通道：NTC 温度(GPIO36) + DHT11 温湿度(GPIO25) + SR602 人体感应(GPIO34) + SW3 按键(GPIO39)
+// 屏幕：ST7789 横屏 280x240（setRotation(3)），CST816T 触摸（SDA=23, SCL=22，四点实测校准系数）
+// 依赖库：Adafruit ST7735 and ST7789 Library、DHT sensor library（库管理器均可安装）
+// 串口 115200（兼容 PySide6 上位机 mini_monitor.py）：
+//   采样 JSON：{"ts":...,"ntc_raw":...,"temp":17.4,"hum":40,"pir":0,"btn":0}（hum=-1 表示尚未稳定）
+//   命令：SET_INTERVAL <ms> / SET_LIMIT <℃> / STREAM <0|1> / PING（返回 ack JSON）
+// 特性：DHT11 每 2s 读一次且丢弃开机前 2 次读数（过滤上电首读 0% 伪值）；PIR 上电前 2~3s 自稳属正常
 
 #include <SPI.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
+#include <DHT.h>
 
-// ---------------- 引脚定义（原理图 + 厂商源码核对） ----------------
-const int PIN_NTC = 36;   // ADC1_CH0，分压 3.3V--NTC--IO36--10K--GND
-const int PIN_BTN = 39;   // SW3，纯输入脚，板载外部 10K 上拉，按下=0（须用 INPUT）
-const int PIN_LED = 27;   // 高电平亮
+// ---------------- 引脚 ----------------
+const int PIN_NTC  = 36;
+const int PIN_BTN  = 39;   // 外部上拉，INPUT，按下=0
+const int PIN_LED  = 27;
+const int PIN_DHT  = 25;   // JP1 S
+const int PIN_PIR  = 34;   // JP6 S（SR602 主动驱动 0/3.3V）
 
 const int TFT_CS   = 5;
 const int TFT_DC   = 17;
 const int TFT_RST  = 21;
 const int TFT_SCK  = 18;
 const int TFT_MOSI = 19;
-const int TFT_BL   = 26;  // 背光高电平亮（与 JP3 WS2812 共用，用屏时勿插灯环）
+const int TFT_BL   = 26;   // 背光（与 JP3 WS2812 共用）
 
 const int TP_SDA = 23;
 const int TP_SCL = 22;
@@ -30,41 +34,48 @@ const uint8_t TP_ADDR = 0x15;
 const int LCD_W = 280;
 const int LCD_H = 240;
 
-// 触摸四点校准系数（实测采集，笔迹已验证准确）
 const float TP_CX[3] = {0.04853f, 1.07792f, -17.82f};
 const float TP_CY[3] = {-0.95331f, -0.06187f, 232.67f};
 
-// ---------------- 界面布局坐标（与触摸命中区域严格一致） ----------------
+// 布局（3 个按钮位置与已验证版本一致）
 const int BTN_Y = 103, BTN_H = 34;
-const int BX_MINUS = 4,  BW_MINUS = 86;   // x: 4..90
-const int BX_PLUS  = 97, BW_PLUS  = 86;   // x: 97..183
-const int BX_STRM  = 190, BW_STRM = 86;   // x: 190..276
+const int BX_MINUS = 4,  BW_MINUS = 86;
+const int BX_PLUS  = 97, BW_PLUS  = 86;
+const int BX_STRM  = 190, BW_STRM = 86;
 
-const int PX = 4, PY = 154, PW = 272, PH = 82;  // 曲线绘制区 y: 154..236
+const int PX = 4, PY = 154, PW = 272, PH = 82;
 
-const uint16_t C_PANEL = 0x18E6;   // 深蓝灰面板色（RGB565）
-const uint16_t C_DIM   = 0x7BEF;   // 灰色说明文字
+const uint16_t C_PANEL = 0x18E6;
+const uint16_t C_DIM   = 0x7BEF;
 
 Adafruit_ST7789 tft = Adafruit_ST7789(&SPI, TFT_CS, TFT_DC, TFT_RST);
+DHT dht(PIN_DHT, DHT11);
 
-// ---------------- 运行状态 ----------------
+// ---------------- 状态 ----------------
 unsigned long sampleIntervalMs = 200;
 unsigned long lastSampleMs = 0;
 String cmdBuf = "";
 
-float tempLimit = 30.0f;         // 超温阈值（℃）
+float tempLimit = 30.0f;
 float lastTemp = NAN;
 int lastRaw = 0;
 int lastBtn = 0;
-bool streamEnabled = true;       // USB 串口采样流开关（屏幕 PAUSE 按钮控制）
 
-// 曲线环形缓冲
+float lastHum = NAN;            // 尚未拿到稳定湿度前为 NAN
+float lastDhtTemp = NAN;
+int dhtGoodCount = 0;           // 有效 DHT 帧计数，前 2 帧丢弃防上电伪值
+unsigned long lastDhtMs = 0;
+
+int lastPir = -1;               // 记录当前 PIR 状态，-1 强制首次绘制
+bool streamEnabled = true;
+
 const int HIST_N = 135;
 float hist[HIST_N];
+uint8_t pirHist[HIST_N];        // 同步记录每帧 PIR 状态，用于曲线底部打点
 int histCount = 0;
-int histHead = 0;                // 下一个写入位置（满时指向最老数据）
+int histHead = 0;
 
-// ---------------- 触摸底层读取 ----------------
+// ---------------- 触摸 ----------------
 bool tpReadRegs(uint8_t reg, uint8_t *buf, uint8_t len) {
   Wire.beginTransmission(TP_ADDR);
   Wire.write(reg);
@@ -75,7 +86,6 @@ bool tpReadRegs(uint8_t reg, uint8_t *buf, uint8_t len) {
   return true;
 }
 
-// 返回是否有手指按下，并输出校准后的屏幕坐标 x(0~279)、y(0~239)
 bool readTouchScreen(int16_t &x, int16_t &y) {
   uint8_t count = 0;
   if (!tpReadRegs(0x02, &count, 1) || count != 1) return false;
@@ -84,14 +94,10 @@ bool readTouchScreen(int16_t &x, int16_t &y) {
 
   int rx = ((bx[0] & 0x0F) << 8) | bx[1];
   int ry = ((by[0] & 0x0F) << 8) | by[1];
-
   float fx = TP_CX[0] * rx + TP_CX[1] * ry + TP_CX[2];
   float fy = TP_CY[0] * rx + TP_CY[1] * ry + TP_CY[2];
-  int ix = (int)(fx + (fx >= 0 ? 0.5f : -0.5f));
-  int iy = (int)(fy + (fy >= 0 ? 0.5f : -0.5f));
-
-  x = constrain(ix, 0, LCD_W - 1);
-  y = constrain(iy, 0, LCD_H - 1);
+  x = constrain((int)(fx + (fx >= 0 ? 0.5f : -0.5f)), 0, LCD_W - 1);
+  y = constrain((int)(fy + (fy >= 0 ? 0.5f : -0.5f)), 0, LCD_H - 1);
   return true;
 }
 
@@ -99,15 +105,36 @@ bool inRect(int x, int y, int rx, int ry, int rw, int rh) {
   return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
 }
 
-// ---------------- NTC 温度换算（B 值公式） ----------------
+// ---------------- 传感器读取 ----------------
 float readTempC(int &rawOut) {
   rawOut = analogRead(PIN_NTC);
   long mvSum = 0;
   for (int i = 0; i < 4; i++) mvSum += analogReadMilliVolts(PIN_NTC);
   float mv = mvSum / 4.0f;
   if (mv <= 0 || mv >= 3200) return NAN;
-  float r = 10000.0f * mv / (3300.0f - mv);      // 10K 分压电阻
+  float r = 10000.0f * mv / (3300.0f - mv);
   return 1.0f / (1.0f / 298.15f + log(r / 10000.0f) / 3950.0f) - 273.15f;
+}
+
+void pollDHT(unsigned long now) {
+  // 上电 1.5s 后首读，之后每 2s 一次（DHT11 规格要求间隔 >=1s）
+  bool due = (lastDhtMs == 0 && now >= 1500) || (lastDhtMs > 0 && now - lastDhtMs >= 2000);
+  if (!due) return;
+  lastDhtMs = now;
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (isnan(h) || isnan(t) || h < 0.0f || h > 100.0f) return;  // 校验/超范围失败丢弃
+
+  dhtGoodCount++;
+  // 丢弃开机前 2 帧（实测首帧可能返回合法的 0.0%/0.7℃ 伪值）
+  if (dhtGoodCount <= 2) return;
+  // 双保险：过滤极端组合伪值（hum=0 且温度异常低）
+  if (h == 0.0f && t < 5.0f) return;
+
+  lastHum = h;
+  lastDhtTemp = t;
+  drawHumArea();   // 湿度只在 DHT 更新时重绘一次
 }
 
 // ---------------- 界面绘制 ----------------
@@ -126,65 +153,85 @@ void drawHeader() {
   tft.print(streamEnabled ? "USB TX: ON " : "USB TX: PAUSE");
 }
 
+void drawStaticFrames() {
+  tft.fillScreen(ST77XX_BLACK);
+  // 温度卡 x:4..114
+  tft.drawRect(4, 27, 110, 72, ST77XX_CYAN);
+  tft.setTextSize(1);
+  tft.setTextColor(C_DIM);
+  tft.setCursor(10, 30);
+  tft.print("TEMP (C)");
+  // 湿度卡 x:118..206
+  tft.drawRect(118, 27, 88, 72, ST77XX_CYAN);
+  tft.setTextColor(C_DIM);
+  tft.setCursor(124, 30);
+  tft.print("HUM (%)");
+  // PIR 卡静态文字（边框随状态变）
+  tft.setCursor(232, 30);
+  tft.setTextColor(C_DIM);
+  tft.print("PIR");
+}
+
 void drawTempArea() {
   bool over = (!isnan(lastTemp) && lastTemp > tempLimit);
-  uint16_t valColor = over ? ST77XX_RED : ST77XX_CYAN;
-
-  tft.fillRect(10, 41, 158, 37, ST77XX_BLACK);
-  tft.setTextSize(5);
-  tft.setTextColor(valColor);
-  tft.setCursor(12, 42);
+  tft.fillRect(8, 43, 102, 35, ST77XX_BLACK);
+  tft.setTextSize((lastTemp < -9.9f || lastTemp >= 100.0f) ? 3 : 4);
+  tft.setTextColor(over ? ST77XX_RED : ST77XX_CYAN);
+  tft.setCursor(10, 46);
   if (isnan(lastTemp)) tft.print("--.-");
   else tft.print(lastTemp, 1);
 
-  tft.fillRect(8, 84, 160, 12, ST77XX_BLACK);
+  tft.fillRect(8, 86, 102, 11, ST77XX_BLACK);
   tft.setTextSize(1);
   tft.setTextColor(C_DIM);
-  tft.setCursor(12, 86);
+  tft.setCursor(10, 88);
   tft.print("raw:");
   tft.print(lastRaw);
-  tft.print("  SW3:");
+  tft.print(" b:");
   tft.print(lastBtn);
 }
 
-void drawLimitArea() {
-  bool over = (!isnan(lastTemp) && lastTemp > tempLimit);
-  tft.fillRect(180, 44, 92, 28, ST77XX_BLACK);
-  tft.setTextSize(3);
-  tft.setTextColor(ST77XX_YELLOW);
-  tft.setCursor(184, 46);
-  tft.print(tempLimit, 1);
+void drawHumArea() {
+  tft.fillRect(122, 43, 80, 35, ST77XX_BLACK);
+  tft.setTextSize(4);
+  tft.setTextColor(ST77XX_GREEN);
+  tft.setCursor(124, 46);
+  if (isnan(lastHum)) tft.print("--");
+  else {
+    tft.print((int)(lastHum + 0.5f));
+    tft.print("%");
+  }
 
-  tft.fillRect(180, 77, 92, 14, ST77XX_BLACK);
+  tft.fillRect(122, 86, 80, 11, ST77XX_BLACK);
   tft.setTextSize(1);
-  tft.setCursor(186, 80);
-  if (isnan(lastTemp)) {
-    tft.setTextColor(C_DIM);
-    tft.print("NO DATA");
-  } else if (over) {
-    tft.setTextColor(ST77XX_RED);
-    tft.print("!! OVER TEMP");
-  } else {
-    tft.setTextColor(ST77XX_GREEN);
-    tft.print("STATUS OK");
+  tft.setTextColor(C_DIM);
+  tft.setCursor(124, 88);
+  if (isnan(lastDhtTemp)) tft.print("DHT warm");
+  else {
+    tft.print("D:");
+    tft.print(lastDhtTemp, 1);
+    tft.print("C");
   }
 }
 
-void drawStaticFrames() {
-  tft.fillScreen(ST77XX_BLACK);
-  // 温度框
-  tft.drawRect(4, 27, 168, 73, ST77XX_CYAN);
+void drawPirCard(int p) {
+  uint16_t border = (p == 1) ? ST77XX_ORANGE : C_DIM;
+  tft.fillRect(209, 26, 68, 74, ST77XX_BLACK);   // 含边框清掉重画
+  tft.drawRect(210, 27, 66, 72, border);
   tft.setTextSize(1);
   tft.setTextColor(C_DIM);
-  tft.setCursor(12, 30);
-  tft.print("TEMP (C)");
-  // 阈值框
-  tft.drawRect(176, 27, 100, 73, ST77XX_CYAN);
+  tft.setCursor(232, 30);
+  tft.print("PIR");
+
+  tft.setTextSize(2);
+  tft.setTextColor((p == 1) ? ST77XX_ORANGE : ST77XX_GREEN);
+  tft.setCursor((p == 1) ? 224 : 220, 50);       // "ON" / "OFF" 大致居中
+  tft.print((p == 1) ? "ON" : "OFF");
+
+  tft.setTextSize(1);
   tft.setTextColor(C_DIM);
-  tft.setCursor(184, 30);
-  tft.print("LIMIT (C)");
-  // 曲线区外框
-  tft.drawRect(PX, PY, PW, PH, C_DIM);
+  tft.setCursor(222, 86);
+  tft.print("human");
 }
 
 void drawButton(int x, int w, const char *label, uint16_t bg, uint16_t border) {
@@ -200,15 +247,13 @@ void drawButton(int x, int w, const char *label, uint16_t bg, uint16_t border) {
 void drawButtons() {
   drawButton(BX_MINUS, BW_MINUS, "Lim -", C_PANEL, ST77XX_CYAN);
   drawButton(BX_PLUS,  BW_PLUS,  "Lim +", C_PANEL, ST77XX_CYAN);
-  if (streamEnabled) {
-    drawButton(BX_STRM, BW_STRM, "PAUSE", tft.color565(20, 80, 45), ST77XX_GREEN);
-  } else {
-    drawButton(BX_STRM, BW_STRM, "START", tft.color565(95, 55, 10), ST77XX_ORANGE);
-  }
+  if (streamEnabled) drawButton(BX_STRM, BW_STRM, "PAUSE", tft.color565(20, 80, 45), ST77XX_GREEN);
+  else               drawButton(BX_STRM, BW_STRM, "START", tft.color565(95, 55, 10), ST77XX_ORANGE);
 }
 
-void pushHist(float t) {
+void pushHist(float t, int pir) {
   hist[histHead] = t;
+  pirHist[histHead] = (uint8_t)pir;
   histHead = (histHead + 1) % HIST_N;
   if (histCount < HIST_N) histCount++;
 }
@@ -217,8 +262,7 @@ int curveY(float v, float lo, float hi) {
   float r = (v - lo) / (hi - lo);
   if (r < 0) r = 0;
   if (r > 1) r = 1;
-  int y = (PY + PH - 3) - (int)(r * (PH - 6));
-  return y;
+  return (PY + PH - 6) - (int)(r * (PH - 10));
 }
 
 void drawCurve() {
@@ -233,35 +277,45 @@ void drawCurve() {
   }
   if (lo > tempLimit) lo = tempLimit;
   if (hi < tempLimit) hi = tempLimit;
-  lo -= 1.0f;
-  hi += 1.0f;
-  if (hi - lo < 4.0f) hi = lo + 4.0f;
+  lo -= 0.6f;
+  hi += 0.6f;
+  if (hi - lo < 3.0f) hi = lo + 3.0f;
 
-  // 曲线区顶部标尺说明
-  tft.fillRect(6, 141, PW, 11, ST77XX_BLACK);
+  // 标尺行：左侧黄色阈值值 + 周期，右侧温度范围
+  tft.fillRect(6, 140, PW, 12, ST77XX_BLACK);
   tft.setTextSize(1);
-  tft.setTextColor(C_DIM);
   tft.setCursor(8, 143);
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.print("LIM:");
+  tft.print(tempLimit, 1);
+  tft.print("C");
+  tft.setTextColor(C_DIM);
+  tft.print("  ");
   tft.print(sampleIntervalMs);
-  tft.print("ms tap=clear");
+  tft.print("ms");
 
-  tft.fillRect(162, 141, 114, 11, ST77XX_BLACK);
+  tft.fillRect(168, 140, 106, 12, ST77XX_BLACK);
   tft.setCursor(172, 143);
   tft.print(hi, 1);
   tft.print("/");
   tft.print(lo, 1);
-  tft.print("C");
 
-  // 清空并重画曲线内部
   tft.fillRect(PX + 1, PY + 1, PW - 2, PH - 2, ST77XX_BLACK);
+  tft.drawRect(PX, PY, PW, PH, C_DIM);
 
-  // 阈值黄色虚线
   int ty = curveY(tempLimit, lo, hi);
   for (int x = PX + 3; x < PX + PW - 4; x += 7) {
     tft.drawLine(x, ty, x + 3, ty, ST77XX_YELLOW);
   }
 
-  // 折线
+  // PIR 触发样本在底部画青色小竖条标记
+  for (int i = 0; i < histCount; i++) {
+    if (pirHist[(histHead - histCount + i + HIST_N) % HIST_N]) {
+      int xp = PX + 3 + (int)((long)i * (PW - 8) / (HIST_N - 1));
+      tft.drawLine(xp, PY + PH - 4, xp, PY + PH - 2, ST77XX_CYAN);
+    }
+  }
+
   for (int i = 1; i < histCount; i++) {
     float v0 = hist[(histHead - histCount + i - 1 + HIST_N) % HIST_N];
     float v1 = hist[(histHead - histCount + i + HIST_N) % HIST_N];
@@ -272,7 +326,7 @@ void drawCurve() {
   }
 }
 
-// ---------------- 串口命令（与上位机协议兼容） ----------------
+// ---------------- 串口命令 ----------------
 void processCommand(const String &cmd) {
   if (cmd.startsWith("SET_INTERVAL")) {
     String arg = cmd.substring(12);
@@ -281,7 +335,7 @@ void processCommand(const String &cmd) {
     if (v < 20) v = 20;
     if (v > 5000) v = 5000;
     sampleIntervalMs = (unsigned long)v;
-    drawCurve();   // 刷新屏幕曲线栏左上角的周期显示
+    drawCurve();
     Serial.printf("{\"ack\":\"set_interval\",\"interval_ms\":%lu}\n", sampleIntervalMs);
   } else if (cmd.startsWith("SET_LIMIT")) {
     String arg = cmd.substring(9);
@@ -290,7 +344,6 @@ void processCommand(const String &cmd) {
     if (v < -10) v = -10;
     if (v > 85) v = 85;
     tempLimit = v;
-    drawLimitArea();
     drawCurve();
     Serial.printf("{\"ack\":\"set_limit\",\"limit_c\":%.1f}\n", tempLimit);
   } else if (cmd.startsWith("STREAM")) {
@@ -328,29 +381,20 @@ void handleTouch() {
 
   int16_t x = 0, y = 0;
   bool down = readTouchScreen(x, y);
-  if (!down) {
-    wasTouching = false;      // 松手后解锁，下一次按下再触发
-    return;
-  }
-  if (wasTouching) return;    // 按住不连发
+  if (!down) { wasTouching = false; return; }
+  if (wasTouching) return;
   if (now - lastActionMs < 150) return;
 
   wasTouching = true;
   lastActionMs = now;
 
   if (inRect(x, y, BX_MINUS, BTN_Y, BW_MINUS, BTN_H)) {
-    tempLimit -= 0.5f;
-    if (tempLimit < -10.0f) tempLimit = -10.0f;
-    drawLimitArea();
+    tempLimit = max(-10.0f, tempLimit - 0.5f);
     drawCurve();
-    drawButtons();
     Serial.printf("{\"ack\":\"touch_limit\",\"limit_c\":%.1f}\n", tempLimit);
   } else if (inRect(x, y, BX_PLUS, BTN_Y, BW_PLUS, BTN_H)) {
-    tempLimit += 0.5f;
-    if (tempLimit > 85.0f) tempLimit = 85.0f;
-    drawLimitArea();
+    tempLimit = min(85.0f, tempLimit + 0.5f);
     drawCurve();
-    drawButtons();
     Serial.printf("{\"ack\":\"touch_limit\",\"limit_c\":%.1f}\n", tempLimit);
   } else if (inRect(x, y, BX_STRM, BTN_Y, BW_STRM, BTN_H)) {
     streamEnabled = !streamEnabled;
@@ -358,7 +402,6 @@ void handleTouch() {
     drawButtons();
     Serial.printf("{\"ack\":\"stream\",\"on\":%d}\n", streamEnabled ? 1 : 0);
   } else if (inRect(x, y, PX, PY, PW, PH)) {
-    // 点曲线区清空历史曲线
     histCount = 0;
     histHead = 0;
     drawCurve();
@@ -370,8 +413,10 @@ void setup() {
   delay(300);
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
-  pinMode(PIN_BTN, INPUT);      // GPIO39 无内部上拉，板载外部 10K
+  pinMode(PIN_BTN, INPUT);
+  pinMode(PIN_PIR, INPUT);
   pinMode(PIN_LED, OUTPUT);
+  dht.begin();
 
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
@@ -385,20 +430,24 @@ void setup() {
   drawStaticFrames();
   drawHeader();
   drawButtons();
-  drawLimitArea();
   drawTempArea();
+  drawHumArea();
+  drawPirCard(0);
+  lastPir = 0;
   drawCurve();
 
-  Serial.println("{\"hello\":\"lx-esp32-lcd-hmi\"}");
+  Serial.println("{\"hello\":\"lx-esp32-v4-multi\"}");
   lastSampleMs = millis();
 }
 
 void loop() {
-  pollSerial();      // 串口命令随时响应
-  handleTouch();     // 触摸按钮轮询
+  pollSerial();
+  handleTouch();
 
   uint32_t now = millis();
   static uint32_t lastCurveMs = 0;
+
+  pollDHT(now);   // DHT 独立 2s 节奏，内部自动限频
 
   if (now - lastSampleMs >= sampleIntervalMs) {
     lastSampleMs = now;
@@ -406,27 +455,32 @@ void loop() {
     int raw = 0;
     float t = readTempC(raw);
     int btn = (digitalRead(PIN_BTN) == LOW) ? 1 : 0;
+    int pir = digitalRead(PIN_PIR) ? 1 : 0;
+
     lastTemp = t;
     lastRaw = raw;
     lastBtn = btn;
 
     bool over = (!isnan(t) && t > tempLimit);
-    digitalWrite(PIN_LED, (btn == 1 || over) ? HIGH : LOW);  // 按键或超温亮灯
+    digitalWrite(PIN_LED, (btn || over || pir == 1) ? HIGH : LOW);
 
-    // 屏幕本地实时显示始终更新（即使暂停了 USB 数据流）
-    drawTempArea();
-    drawLimitArea();
+    drawTempArea();   // raw/SW3 也在这里面，跟着采样周期刷新
 
-    if (!isnan(t)) pushHist(t);
-    if (now - lastCurveMs >= 300) {
+    if (pir != lastPir) {   // 只在状态变化时重绘 PIR 卡
+      lastPir = pir;
+      drawPirCard(pir);
+    }
+
+    if (!isnan(t)) pushHist(t, pir);
+    if (now - lastCurveMs >= 400) {
       lastCurveMs = now;
       drawCurve();
     }
 
-    // USB 串口数据流（格式与电脑上位机完全兼容）
     if (streamEnabled) {
-      Serial.printf("{\"ts\":%lu,\"ntc_raw\":%d,\"temp\":%.1f,\"btn\":%d}\n",
-                    now, raw, isnan(t) ? -99.9f : t, btn);
+      int humOut = isnan(lastHum) ? -1 : (int)(lastHum + 0.5f);
+      Serial.printf("{\"ts\":%lu,\"ntc_raw\":%d,\"temp\":%.1f,\"hum\":%d,\"pir\":%d,\"btn\":%d}\n",
+                    now, raw, isnan(t) ? -99.9f : t, humOut, pir, btn);
     }
   }
 }

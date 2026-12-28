@@ -103,7 +103,8 @@ class SerialReader(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ESP32 采集上位机 v0.7 —— 双端阈值与采样周期同步")
+        self.setWindowTitle("ESP32 采集上位机 v0.8 —— 温湿度/人体多通道 + 双端同步")
+        self.resize(1120, 860)
         self.resize(960, 740)
         self.reader = None
 
@@ -115,6 +116,8 @@ class MainWindow(QMainWindow):
         self.t_buf = deque()
         self.temp_buf = deque()
         self.btn_buf = deque()
+        self.hum_buf = deque()      # 湿度缓存（未稳定时用 NaN 断点）
+        self.pir_buf = deque()      # 人体感应缓存
         self.last_temp = None        # 最近一次温度，用于阈值变化时立即刷新提示
 
         # CSV 状态
@@ -244,7 +247,14 @@ class MainWindow(QMainWindow):
         self.threshold_line.sigDragged.connect(self.on_line_dragged)
         self.temp_plot.addItem(self.threshold_line)
 
-        self.btn_plot = self.plots.addPlot(title="按键 (0/1)", row=1, col=0)
+        self.hum_plot = self.plots.addPlot(title="湿度曲线 (DHT11 %RH)", row=1, col=0)
+        self.hum_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.hum_plot.setLabel("left", "%RH")
+        self.hum_plot.setLabel("bottom", "时间 (s)")
+        self.hum_plot.setMouseEnabled(x=False, y=True)
+        self.hum_curve = self.hum_plot.plot(pen=pg.mkPen("#4dabf7", width=2))
+
+        self.btn_plot = self.plots.addPlot(title="开关量：按键 btn (蓝) / 人体感应 pir (黄)  0/1", row=2, col=0)
         self.btn_plot.showGrid(x=True, y=True, alpha=0.3)
         self.btn_plot.setLabel("left", "状态")
         self.btn_plot.setLabel("bottom", "时间 (s)")
@@ -252,6 +262,7 @@ class MainWindow(QMainWindow):
         self.btn_plot.getAxis("left").setTicks([[(0, "0"), (1, "1")]])
         self.btn_plot.setMouseEnabled(x=False, y=False)
         self.btn_curve = self.btn_plot.plot(pen=pg.mkPen("#4dabf7", width=2), stepMode="right")
+        self.pir_curve = self.btn_plot.plot(pen=pg.mkPen("#ffd43b", width=2), stepMode="right")
 
         root.addWidget(self.plots, 3)
 
@@ -379,7 +390,7 @@ class MainWindow(QMainWindow):
 
         self.csv_fh = f
         self.csv_writer = csv.writer(f)
-        self.csv_writer.writerow(["pc_time", "ts_ms", "temp_c", "btn", "ntc_raw"])
+        self.csv_writer.writerow(["pc_time", "ts_ms", "temp_c", "hum_rh", "pir", "btn", "ntc_raw"])
         self.csv_path = path
         self.csv_rows = 0
         self.session_rows = []   # 清空本轮样本（报告统计用）
@@ -508,10 +519,15 @@ class MainWindow(QMainWindow):
 
         rows = self.session_rows
         n = len(rows)
-        temps = [r[1] for r in rows if isinstance(r[1], (int, float)) and r[1] > -90]  # 排除 -99.9 无效值
-        ts_list = [r[0] for r in rows if isinstance(r[0], (int, float))]
+        temps = [r["temp"] for r in rows if isinstance(r.get("temp"), (int, float)) and r["temp"] > -90]
+        hums = [r["hum"] for r in rows if isinstance(r.get("hum"), (int, float)) and r["hum"] >= 0]
+        ts_list = [r["ts"] for r in rows if isinstance(r.get("ts"), (int, float))]
         diffs = [b - a for a, b in zip(ts_list, ts_list[1:]) if b >= a]
-        presses = sum(1 for a, b in zip(rows, rows[1:]) if a[2] == 0 and b[2] == 1)
+        btn_seq = [r.get("btn") for r in rows]
+        presses = sum(1 for a, b in zip(btn_seq, btn_seq[1:]) if a == 0 and b == 1)
+        pir_vals = [r["pir"] for r in rows if r.get("pir") is not None]
+        pir_trigs = sum(1 for a, b in zip(pir_vals, pir_vals[1:]) if a == 0 and b == 1)
+        pir_ratio = (sum(pir_vals) / len(pir_vals) * 100.0) if pir_vals else 0.0
         limit = self.limit_spin.value()
         exceed = sum(1 for t in temps if t > limit)
 
@@ -536,11 +552,28 @@ class MainWindow(QMainWindow):
             f"- 实收样本：{n} 条（应到约 {expected} 条，完整度 {complete:.1f}%）",
             f"- 数据文件：`{self.csv_path}`",
             "",
-            "## 温度",
+            "## 温度（NTC）",
             f"- 平均：{t_avg:.1f} ℃",
             f"- 最高：{t_max:.1f} ℃",
             f"- 最低：{t_min:.1f} ℃",
             f"- 超温阈值：{limit:.1f} ℃，超温样本：{exceed} 次",
+        ]
+        if hums:
+            h_avg = sum(hums) / len(hums)
+            lines += [
+                "",
+                "## 湿度（DHT11）",
+                f"- 有效湿度样本：{len(hums)}/{n}",
+                f"- 平均：{h_avg:.1f} %RH，最高：{max(hums):.0f} %RH，最低：{min(hums):.0f} %RH",
+            ]
+        if pir_vals:
+            lines += [
+                "",
+                "## 人体感应（SR602）",
+                f"- 触发次数：{pir_trigs} 次（0→1 上升沿计数）",
+                f"- 检测到人样本占比：{pir_ratio:.1f}%",
+            ]
+        lines += [
             "",
             "## 按键",
             f"- 按下次数：{presses} 次（0→1 上升沿计数）",
@@ -594,8 +627,10 @@ class MainWindow(QMainWindow):
         lim = self.limit_spin.value()
         ok1 = self.reader.send_line(f"SET_INTERVAL {ms}")
         ok2 = self.reader.send_line(f"SET_LIMIT {lim:.1f}")
-        if ok1 and ok2:
-            self.append(f"[初始同步] 已把 采样周期 {ms} ms、阈值 {lim:.1f} ℃ 对齐到开发板")
+        # 防止上次在板子触屏按过 PAUSE 后，重开 PC 上位机拿不到任何采样数据
+        ok3 = self.reader.send_line("STREAM 1")
+        if ok1 and ok2 and ok3:
+            self.append(f"[初始同步] 已对齐 采样周期 {ms} ms、阈值 {lim:.1f} ℃，并确保串口数据流开启")
 
     def on_line_dragged(self, *args):
         """鼠标拖动黄虚线时，把新值同步回输入框。"""
@@ -629,25 +664,36 @@ class MainWindow(QMainWindow):
         self.t_buf.clear()
         self.temp_buf.clear()
         self.btn_buf.clear()
+        self.hum_buf.clear()
+        self.pir_buf.clear()
         self.temp_curve.setData([], [])
         self.btn_curve.setData([], [])
+        self.hum_curve.setData([], [])
+        self.pir_curve.setData([], [])
 
-    def update_plots(self, x: float, temp: float, btn: float):
+    def update_plots(self, x: float, temp: float, btn: float, hum=None, pir=None):
         self.t_buf.append(x)
         self.temp_buf.append(temp)
         self.btn_buf.append(btn)
+        self.hum_buf.append(float(hum) if hum is not None else float("nan"))
+        self.pir_buf.append(float(pir) if pir is not None else float("nan"))
 
         while self.t_buf and self.t_buf[0] < x - WINDOW_S:
             self.t_buf.popleft()
             self.temp_buf.popleft()
             self.btn_buf.popleft()
+            self.hum_buf.popleft()
+            self.pir_buf.popleft()
 
         xs = list(self.t_buf)
         self.temp_curve.setData(xs, list(self.temp_buf))
         self.btn_curve.setData(xs, list(self.btn_buf))
+        self.hum_curve.setData(xs, list(self.hum_buf), connect="finite")
+        self.pir_curve.setData(xs, list(self.pir_buf), connect="finite")
 
         x_max = max(10.0, x)
         self.temp_plot.setXRange(max(0.0, x_max - WINDOW_S), x_max, padding=0)
+        self.hum_plot.setXRange(max(0.0, x_max - WINDOW_S), x_max, padding=0)
         self.btn_plot.setXRange(max(0.0, x_max - WINDOW_S), x_max, padding=0)
 
     # ================= 收数据 =================
@@ -687,6 +733,16 @@ class MainWindow(QMainWindow):
         btn = data.get("btn")
         raw = data.get("ntc_raw", "?")
 
+        # 湿度/人体字段兼容：hum=-1 为开机未稳定占位，旧固件无这两个字段时为 None
+        hum_val = None
+        hv = data.get("hum", None)
+        if isinstance(hv, (int, float)) and hv >= 0:
+            hum_val = float(hv)
+        pir_val = None
+        pv = data.get("pir", None)
+        if isinstance(pv, (int, float)):
+            pir_val = 1 if pv else 0
+
         # 阈值提示：只要收到温度就判断（暂停/未开始时也提示）
         if temp is not None:
             try:
@@ -701,14 +757,17 @@ class MainWindow(QMainWindow):
                 if self.t0_ms is None:
                     self.t0_ms = ts
                 x = (ts - self.t0_ms) / 1000.0
-                self.update_plots(x, float(temp), float(btn))
-                self.session_rows.append((ts, float(temp), float(btn), raw))
+                self.update_plots(x, float(temp), float(btn), hum_val, pir_val)
+                self.session_rows.append({
+                    "ts": ts, "temp": float(temp), "btn": float(btn), "raw": raw,
+                    "hum": hum_val, "pir": pir_val,
+                })
 
             if self.csv_fh is not None:
                 try:
                     self.csv_writer.writerow([
                         dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                        ts, temp, btn, raw,
+                        ts, temp, ("" if hum_val is None else hum_val), pir_val, btn, raw,
                     ])
                     self.csv_fh.flush()
                     self.csv_rows += 1
@@ -717,7 +776,9 @@ class MainWindow(QMainWindow):
                     self.append(f"[CSV] 写入失败: {e}")
                     self.end_collection("写入出错，自动结束")
 
-        self.append(f"ts={ts}  temp={temp}℃  btn={btn}  raw={raw}")
+        hum_txt = f"{hum_val:.0f}%" if hum_val is not None else "--"
+        pir_txt = str(pir_val) if pir_val is not None else "-"
+        self.append(f"ts={ts}  temp={temp}℃  hum={hum_txt}  pir={pir_txt}  btn={btn}")
 
     def append(self, text: str):
         hhmmss = time.strftime("%H:%M:%S")
