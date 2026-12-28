@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+.idea/
+.vscode/
+
+# 本地运行产生的采集数据和报告不入库（样例见 docs/）
+host/data/
+host/reports/
